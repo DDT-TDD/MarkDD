@@ -1,21 +1,13 @@
 const { contextBridge, ipcRenderer } = require('electron');
 const fs = require('fs');
 const path = require('path');
-
-function isAllowedAppPath(targetPath) {
-  const resolved = path.resolve(targetPath).toLowerCase().replace(/\\/g, '/');
-  const roots = [path.resolve(__dirname, '..', '..'), process.resourcesPath]
-    .filter(Boolean)
-    .map(r => path.resolve(r).toLowerCase().replace(/\\/g, '/'));
-  return roots.some(root => resolved === root || resolved.startsWith(root + '/'));
-}
+const { toFsPath, isSafeFilesystemPath } = require('../common/path-utils');
 
 function isSafePath(targetPath) {
-  if (!targetPath || typeof targetPath !== 'string' || targetPath.includes('\0')) return false;
-  if (isAllowedAppPath(targetPath)) return true;
-  const lower = path.resolve(targetPath).toLowerCase().replace(/\\/g, '/');
-  const blocked = ['c:/windows/', 'c:/program files/', 'c:/program files (x86)/', '/.ssh/', '/.gnupg/', '/.aws/'];
-  return !blocked.some(b => lower.includes(b));
+  return isSafeFilesystemPath(targetPath, [
+    path.resolve(__dirname, '..', '..'),
+    process.resourcesPath
+  ]);
 }
 
 function assertSafePath(targetPath) {
@@ -72,21 +64,21 @@ contextBridge.exposeInMainWorld('electronAPI', {
     }
   },
   fs: {
-    existsSync: (p) => { try { return isSafePath(p) && fs.existsSync(p); } catch (_) { return false; } },
-    readFileSync: (p, opts) => { assertSafePath(p); return fs.readFileSync(p, opts); },
-    writeFileSync: (p, data, opts) => { assertSafePath(p); return fs.writeFileSync(p, data, opts); },
-    readdirSync: (p, opts) => { assertSafePath(p); return mapDirents(fs.readdirSync(p, opts), opts); },
-    mkdirSync: (p, opts) => { assertSafePath(p); return fs.mkdirSync(p, opts); },
-    unlinkSync: (p) => { assertSafePath(p); return fs.unlinkSync(p); },
-    statSync: (p) => { assertSafePath(p); return serializeStat(fs.statSync(p)); },
+    existsSync: (p) => { try { return isSafePath(p) && fs.existsSync(toFsPath(p)); } catch (_) { return false; } },
+    readFileSync: (p, opts) => { assertSafePath(p); return fs.readFileSync(toFsPath(p), opts); },
+    writeFileSync: (p, data, opts) => { assertSafePath(p); return fs.writeFileSync(toFsPath(p), data, opts); },
+    readdirSync: (p, opts) => { assertSafePath(p); return mapDirents(fs.readdirSync(toFsPath(p), opts), opts); },
+    mkdirSync: (p, opts) => { assertSafePath(p); return fs.mkdirSync(toFsPath(p), opts); },
+    unlinkSync: (p) => { assertSafePath(p); return fs.unlinkSync(toFsPath(p)); },
+    statSync: (p) => { assertSafePath(p); return serializeStat(fs.statSync(toFsPath(p))); },
     promises: {
-      readFile: (p, opts) => { assertSafePath(p); return fs.promises.readFile(p, opts); },
-      writeFile: (p, data, opts) => { assertSafePath(p); return fs.promises.writeFile(p, data, opts); },
-      mkdir: (p, opts) => { assertSafePath(p); return fs.promises.mkdir(p, opts); },
-      readdir: async (p, opts) => { assertSafePath(p); return mapDirents(await fs.promises.readdir(p, opts), opts); },
-      stat: async (p) => { assertSafePath(p); return serializeStat(await fs.promises.stat(p)); },
-      access: (p, mode) => { assertSafePath(p); return fs.promises.access(p, mode); },
-      unlink: (p) => { assertSafePath(p); return fs.promises.unlink(p); }
+      readFile: (p, opts) => { assertSafePath(p); return fs.promises.readFile(toFsPath(p), opts); },
+      writeFile: (p, data, opts) => { assertSafePath(p); return fs.promises.writeFile(toFsPath(p), data, opts); },
+      mkdir: (p, opts) => { assertSafePath(p); return fs.promises.mkdir(toFsPath(p), opts); },
+      readdir: async (p, opts) => { assertSafePath(p); return mapDirents(await fs.promises.readdir(toFsPath(p), opts), opts); },
+      stat: async (p) => { assertSafePath(p); return serializeStat(await fs.promises.stat(toFsPath(p))); },
+      access: (p, mode) => { assertSafePath(p); return fs.promises.access(toFsPath(p), mode); },
+      unlink: (p) => { assertSafePath(p); return fs.promises.unlink(toFsPath(p)); }
     }
   },
   path: {

@@ -163,10 +163,20 @@ pub fn run() {
 
             let mut target_file = None;
             for arg in argv.iter().skip(1) {
-                if !arg.starts_with("--") && !arg.ends_with(".exe") {
-                    let p = std::path::Path::new(arg);
+                let clean = arg.trim().trim_matches('"');
+                if !clean.is_empty() && !clean.starts_with("--") && !clean.to_lowercase().ends_with(".exe") {
+                    let check_path = if cfg!(target_os = "windows") && clean.len() >= 248 && !clean.starts_with("\\\\?\\") {
+                        if clean.starts_with("\\\\") {
+                            format!("\\\\?\\UNC\\{}", &clean[2..])
+                        } else {
+                            format!("\\\\?\\{}", clean)
+                        }
+                    } else {
+                        clean.to_string()
+                    };
+                    let p = std::path::Path::new(&check_path);
                     if p.exists() && p.is_file() {
-                        target_file = Some(arg.clone());
+                        target_file = Some(clean.to_string());
                         break;
                     }
                 }

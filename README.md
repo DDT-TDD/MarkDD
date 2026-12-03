@@ -40,7 +40,7 @@ What this repository includes
 
 A fully-featured Markdown editor with advanced capabilities, combining the best features from MarkText, VS Code Markdown Preview Enhanced, Markmap, and obsidian-tikzjax.
 
-![Version](https://img.shields.io/badge/Version-2.5.0-blue)
+![Version](https://img.shields.io/badge/Version-2.5.1-blue)
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Tauri](https://img.shields.io/badge/Tauri-2.11.3-blue)
 ![Electron](https://img.shields.io/badge/Electron-39.8.10-blue)

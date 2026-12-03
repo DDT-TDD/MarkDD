@@ -273,10 +273,11 @@ ${navItems}
      * Resolve local vendor asset URL for offline presentation rendering
      */
     getVendorAssetUrl(file) {
+        if (typeof window !== 'undefined' && window.MarkDDBridge && typeof window.MarkDDBridge.getVendorUrl === 'function') {
+            return window.MarkDDBridge.getVendorUrl(file);
+        }
         if (typeof window !== 'undefined' && window.location && window.location.href && !window.location.href.startsWith('about:')) {
-            try {
-                return new URL('vendor/' + file, window.location.href).href;
-            } catch (e) {}
+            try { return new URL('vendor/' + file, window.location.href).href; } catch (e) {}
         }
         return 'vendor/' + file;
     }
@@ -2053,7 +2054,7 @@ ${navItems}
 
                 // Resolve local/relative/file:// image URLs consistently across Electron and Tauri
                 if (typeof window !== 'undefined' && window.MarkDDBridge && typeof window.MarkDDBridge.resolveImageUrl === 'function') {
-                    const currentFile = (window.app && window.app.editor && window.app.editor.currentFile) || null;
+                    const appRef = window.app || window.markddApp; const currentFile = (appRef && appRef.editor && appRef.editor.currentFile) || null;
                     htmlContent = htmlContent.replace(/<img\b([^>]*?)\bsrc=(["'])([^"']+)\2([^>]*)>/gi, (m, pre, q, srcVal, post) => {
                         const resolved = window.MarkDDBridge.resolveImageUrl(srcVal, currentFile);
                         return `<img${pre}src=${q}${resolved}${q}${post}>`;

@@ -3,6 +3,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { toFsPath, isSafeFilesystemPath, isReadOnlyError } = require('../common/path-utils');
 const SESSION_TOKEN = process.env.MARKDD_BACKEND_TOKEN || crypto.randomBytes(32).toString('hex');
 
 
@@ -15,7 +16,7 @@ function parseCliStartupFile(argv) {
             try {
                 const cleanArg = arg.trim().replace(/^["']|["']$/g, '');
                 const normalized = path.normalize(cleanArg);
-                if (fs.existsSync(normalized)) {
+                const fsNorm = toFsPath(normalized); if (fs.existsSync(fsNorm) && fs.statSync(fsNorm).isFile()) {
                     return normalized;
                 }
             } catch (err) {
@@ -85,7 +86,7 @@ try {
     packageData = JSON.parse(fs.readFileSync(packagePath, 'utf-8'));
 } catch (e) {
     // Fallback: version must always match package.json — update both together
-    packageData = { name: "MarkDD Editor", version: "2.5.0", description: "A fully-featured Markdown editor", author: "MarkDD Team" };
+    packageData = { name: "MarkDD Editor", version: "2.5.1", description: "A fully-featured Markdown editor", author: "MarkDD Team" };
 }
 
 const PORT = 3001;
@@ -104,20 +105,13 @@ function percentDecode(s) {
     return result;
 }
 
+function getActivePort() {
+  const addr = (typeof server !== 'undefined' && server && typeof server.address === 'function') ? server.address() : null;
+  return (addr && typeof addr === 'object' && addr.port) ? addr.port : PORT;
+}
+
 function isSafeUserPath(targetPath) {
-    if (!targetPath || typeof targetPath !== 'string' || targetPath.includes('\0')) return false;
-    const resolved = path.resolve(targetPath);
-    const lower = resolved.toLowerCase().replace(/\\/g, '/');
-    const blocked = [
-        'c:/windows/',
-        'c:/program files/',
-        'c:/program files (x86)/',
-        '/.ssh/',
-        '/.gnupg/',
-        '/.aws/'
-    ];
-    if (blocked.some(b => lower.includes(b))) return false;
-    return true;
+  return isSafeFilesystemPath(targetPath, [path.join(__dirname, '..', '..')]);
 }
 
 function isAuthorizedRequest(req, parsedUrl) {
@@ -161,7 +155,23 @@ const server = http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url, `http://localhost:${PORT}`);
     const pathname = parsedUrl.pathname;
 
-    // 0a. Single-instance push endpoint (handles double-clicking files when app is already running)
+    // 0a. Health check endpoint (unauthenticated loopback liveness + port/token handshake)
+    if (pathname === '/health') {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ ok: true, status: 'ok', port: getActivePort(), token: SESSION_TOKEN }));
+        return;
+    }
+
+    // Enforce per-session token on ALL other endpoints
+    if (!isAuthorizedRequest(req, parsedUrl)) {
+        res.statusCode = 401;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'Unauthorized: missing or invalid session token' }));
+        return;
+    }
+
+    // 0b. Single-instance push endpoint (handles double-clicking files when app is already running)
     if (pathname === '/open-file-instance') {
         let body = '';
         req.on('data', chunk => body += chunk);
@@ -183,17 +193,41 @@ const server = http.createServer(async (req, res) => {
         return;
     }
 
-    // 0b. Health check endpoint
-    if (pathname === '/health') {
-        const addr = server.address();
-        const activePort = (addr && typeof addr === 'object') ? addr.port : PORT;
-        res.statusCode = 200;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ ok: true, status: 'ok', port: activePort, token: SESSION_TOKEN }));
+    // 0c. Local offline vendor assets endpoint (for Tauri preview windows & Puppeteer PDF exports)
+    if (pathname.startsWith('/vendor/')) {
+        const vendorRoot = path.resolve(__dirname, '..', 'renderer', 'vendor');
+        const relVendor = pathname.slice('/vendor/'.length).replace(/^\/+/, '');
+        const resolvedVendor = path.resolve(vendorRoot, relVendor);
+        if (!resolvedVendor.startsWith(vendorRoot + path.sep) && resolvedVendor !== vendorRoot) {
+            res.statusCode = 403;
+            res.end('Forbidden');
+            return;
+        }
+        try {
+            const data = fs.readFileSync(resolvedVendor);
+            const ext = path.extname(resolvedVendor).toLowerCase();
+            const mimes = {
+                '.js': 'application/javascript; charset=utf-8',
+                '.css': 'text/css; charset=utf-8',
+                '.woff2': 'font/woff2',
+                '.woff': 'font/woff',
+                '.ttf': 'font/ttf',
+                '.svg': 'image/svg+xml',
+                '.png': 'image/png',
+                '.json': 'application/json; charset=utf-8'
+            };
+            res.statusCode = 200;
+            res.setHeader('Content-Type', mimes[ext] || 'application/octet-stream');
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            res.end(data);
+        } catch (err) {
+            res.statusCode = 404;
+            res.end('Vendor asset not found');
+        }
         return;
     }
 
-    // 0b. SSE endpoints for live preview reload
+    // 0d. SSE endpoints for live preview reload
     if (pathname === '/preview-events/cv') {
         res.writeHead(200, {
             'Content-Type': 'text/event-stream',
@@ -218,7 +252,7 @@ const server = http.createServer(async (req, res) => {
         req.on('close', () => presentationSseClients.delete(res));
         return;
     }
-    // 0c. Preview version polling endpoints (fallback for non-SSE)
+    // 0e. Preview version polling endpoints (fallback for non-SSE)
     if (pathname === '/preview-version/cv') {
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json');
@@ -234,7 +268,8 @@ const server = http.createServer(async (req, res) => {
 
     // 1. Direct synchronous file system endpoints (accessed by bridge.js fsMock)
     if (pathname.startsWith('/fs/')) {
-        const queryPath = percentDecode(parsedUrl.searchParams.get('path') || '');
+        const rawQ = parsedUrl.searchParams.get('path') || '';
+        const queryPath = rawQ.includes('\0') ? '' : rawQ;
         if (queryPath && !isSafeUserPath(queryPath)) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
@@ -243,7 +278,7 @@ const server = http.createServer(async (req, res) => {
         }
         
         if (pathname === '/fs/exists') {
-            const exists = fs.existsSync(queryPath);
+            const exists = fs.existsSync(toFsPath(queryPath));
             res.statusCode = 200;
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ exists }));
@@ -252,7 +287,7 @@ const server = http.createServer(async (req, res) => {
 
         if (pathname === '/fs/read') {
             try {
-                const data = fs.readFileSync(queryPath);
+                const data = fs.readFileSync(toFsPath(queryPath));
                 res.statusCode = 200;
                 let mime = 'application/octet-stream';
                 const lowerPath = queryPath.toLowerCase();
@@ -292,7 +327,7 @@ const server = http.createServer(async (req, res) => {
             req.on('end', () => {
                 try {
                     const data = Buffer.concat(body);
-                    fs.writeFileSync(queryPath, data);
+                    fs.writeFileSync(toFsPath(queryPath), data);
                     res.statusCode = 200;
                     res.end('ok');
                 } catch (err) {
@@ -305,7 +340,7 @@ const server = http.createServer(async (req, res) => {
 
         if (pathname === '/fs/readdir') {
             try {
-                const files = fs.readdirSync(queryPath);
+                const files = fs.readdirSync(toFsPath(queryPath));
                 res.statusCode = 200;
                 res.setHeader('Content-Type', 'application/json');
                 res.end(JSON.stringify(files));
@@ -319,7 +354,7 @@ const server = http.createServer(async (req, res) => {
         if (pathname === '/fs/mkdir') {
             const recursive = parsedUrl.searchParams.get('recursive') === 'true';
             try {
-                fs.mkdirSync(queryPath, { recursive });
+                fs.mkdirSync(toFsPath(queryPath), { recursive });
                 res.statusCode = 200;
                 res.end('ok');
             } catch (err) {
@@ -336,7 +371,7 @@ const server = http.createServer(async (req, res) => {
 
         if (pathname === '/fs/stat') {
             try {
-                const stat = fs.statSync(queryPath);
+                const stat = fs.statSync(toFsPath(queryPath));
                 res.statusCode = 200;
                 res.setHeader('Content-Type', 'application/json');
                 res.end(JSON.stringify({
@@ -354,7 +389,7 @@ const server = http.createServer(async (req, res) => {
 
         if (pathname === '/fs/unlink') {
             try {
-                fs.unlinkSync(queryPath);
+                fs.unlinkSync(toFsPath(queryPath));
                 res.statusCode = 200;
                 res.end('ok');
             } catch (err) {
@@ -382,7 +417,7 @@ const server = http.createServer(async (req, res) => {
                     '.tif':  'image/tiff'
                 };
                 const mime = mimes[ext] || 'application/octet-stream';
-                const data = fs.readFileSync(queryPath);
+                const data = fs.readFileSync(toFsPath(queryPath));
                 res.statusCode = 200;
                 res.setHeader('Content-Type', mime);
                 res.setHeader('Cache-Control', 'public, max-age=3600');
@@ -424,9 +459,11 @@ const server = http.createServer(async (req, res) => {
 
     // 3. Static server for Book mode live previews (if serving)
     if (activeBookServe) {
-        const safePath = (pathname === '/' || pathname === '') ? '/index.html' : pathname;
-        const targetPath = path.join(activeBookServe, safePath);
-        if (fs.existsSync(targetPath) && fs.statSync(targetPath).isFile()) {
+        const serveRoot = path.resolve(activeBookServe);
+        const relBook = ((pathname === '/' || pathname === '') ? 'index.html' : pathname).replace(/^\/+/, '');
+        const targetPath = path.resolve(serveRoot, relBook);
+        const inRoot = targetPath === serveRoot || targetPath.startsWith(serveRoot + path.sep);
+        if (inRoot && fs.existsSync(toFsPath(targetPath)) && fs.statSync(toFsPath(targetPath)).isFile()) {
             const ext = path.extname(targetPath).toLowerCase();
             const mimes = {
                 '.html': 'text/html; charset=utf-8',
@@ -467,7 +504,7 @@ function getUserDataPath() {
  * @returns {string} HTML with the reload script injected before </body>
  */
 function injectLiveReloadScript(html, type) {
-    const sseUrl = `http://localhost:${PORT}/preview-events/${type}`;
+    const activePort = getActivePort(); const tok = encodeURIComponent(SESSION_TOKEN); const sseUrl = `http://127.0.0.1:${activePort}/preview-events/${type}?token=${tok}`;
     const script = `\n<script>
 (function() {
   'use strict';
@@ -487,7 +524,7 @@ function injectLiveReloadScript(html, type) {
     } catch(err) {
       // SSE not supported — fall back to polling
       setInterval(function() {
-        fetch('http://localhost:${PORT}/preview-version/${type}')
+        fetch('http://127.0.0.1:${activePort}/preview-version/${type}?token=${tok}')
           .then(function(r){ return r.json(); })
           .then(function(d) {
             if (initialVersion === null) { initialVersion = d.version; return; }
@@ -610,53 +647,70 @@ async function handleIpc(channel, payload) {
                     return { success: false, error: 'No file path provided to read-file' };
                 }
                 const normalized = path.normalize(targetPath);
-                if (!fs.existsSync(normalized)) {
+                if (!isSafeUserPath(normalized)) {
+                    return { success: false, error: 'Access denied: restricted system or credential path' };
+                }
+                const fsPath = toFsPath(normalized);
+                if (!fs.existsSync(fsPath)) {
                     return { success: false, error: `File not found: ${normalized}`, code: 'ENOENT' };
                 }
-                const content = fs.readFileSync(normalized, 'utf-8');
+                const content = fs.readFileSync(fsPath, 'utf-8');
                 return { success: true, content, filePath: normalized };
             } catch (err) {
-                return { success: false, error: err.message };
+                return { success: false, error: err.message, code: err.code };
             }
         }
 
-        case 'save-diagram-file':
+        case 'save-diagram-file': {
+            if (!payload.filePath || !isSafeUserPath(payload.filePath)) return { success: false, error: 'Access denied: unsafe path' };
             if (payload.format === 'png' && (!payload.content || payload.content.length === 0) && payload.svgContent) {
+                let browser = null;
                 try {
                     const puppeteer = require('puppeteer');
-                    const browser = await puppeteer.launch({
-                        headless: true,
-                        args: ['--no-sandbox', '--disable-setuid-sandbox']
-                    });
+                    const launchOpts = { headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] };
+                    const sysBrowser = findSystemBrowser();
+                    if (sysBrowser) launchOpts.executablePath = sysBrowser;
+                    browser = await puppeteer.launch(launchOpts);
                     const page = await browser.newPage();
                     const html = `<!DOCTYPE html><html><body style="margin:0;padding:0;background:#ffffff;">${payload.svgContent}</body></html>`;
                     await page.setContent(html, { waitUntil: 'load' });
                     const el = await page.waitForSelector('svg', { timeout: 5000 });
                     const buf = await el.screenshot({ type: 'png' });
-                    await browser.close();
-                    fs.writeFileSync(payload.filePath, buf);
+                    fs.writeFileSync(toFsPath(payload.filePath), buf);
                     return { success: true, filePath: payload.filePath };
                 } catch (pErr) {
                     console.error('[Tauri Backend] save-diagram-file rasterization error:', pErr);
+                } finally {
+                    if (browser) { try { await browser.close(); } catch (_) {} }
                 }
             }
             if (payload.encoding === 'base64') {
-                fs.writeFileSync(payload.filePath, Buffer.from(payload.content, 'base64'));
+                fs.writeFileSync(toFsPath(payload.filePath), Buffer.from(payload.content, 'base64'));
             } else {
-                fs.writeFileSync(payload.filePath, payload.content, 'utf-8');
+                fs.writeFileSync(toFsPath(payload.filePath), payload.content, 'utf-8');
             }
             return { success: true, filePath: payload.filePath };
-
-        case 'save-file':
-            if (payload.encoding === 'base64') {
-                fs.writeFileSync(payload.filePath, Buffer.from(payload.content, 'base64'));
-            } else {
-                fs.writeFileSync(payload.filePath, payload.content, 'utf-8');
+        }
+        case 'save-file': {
+            try {
+                if (!payload.filePath || !isSafeUserPath(payload.filePath)) {
+                    return { success: false, error: 'Access denied: restricted or missing path' };
+                }
+                const target = toFsPath(payload.filePath);
+                if (payload.encoding === 'base64') {
+                    fs.writeFileSync(target, Buffer.from(payload.content, 'base64'));
+                } else {
+                    fs.writeFileSync(target, payload.content, 'utf-8');
+                }
+                return { success: true, filePath: payload.filePath };
+            } catch (err) {
+                return { success: false, error: err.message, code: err.code, readOnly: isReadOnlyError(err) };
             }
-            return { success: true, filePath: payload.filePath };
+        }
 
         case 'export-html':
-            fs.writeFileSync(payload.filePath, payload.html, 'utf-8');
+            if (!payload.filePath || !isSafeUserPath(payload.filePath)) return { success: false, error: 'Access denied: unsafe path' };
+            fs.writeFileSync(toFsPath(payload.filePath), payload.html, 'utf-8');
             return { success: true, filePath: payload.filePath };
 
         // CV operations
@@ -678,29 +732,33 @@ async function handleIpc(channel, payload) {
             return cvPreviewWindowOpen;
 
         case 'save-cv-html':
-            fs.writeFileSync(payload.filePath, payload.html, 'utf-8');
+            if (!payload.filePath || !isSafeUserPath(payload.filePath)) return { success: false, error: 'Access denied: unsafe path' };
+            fs.writeFileSync(toFsPath(payload.filePath), payload.html, 'utf-8');
             return { success: true, filePath: payload.filePath };
 
         case 'export-cv-pdf': {
+            if (!payload.filePath || !isSafeUserPath(payload.filePath)) return { success: false, error: 'Access denied: unsafe path' };
             const puppeteerCv = require('puppeteer');
-            const launchOpts = {
-                headless: true,
-                args: ['--no-sandbox', '--disable-setuid-sandbox']
-            };
+            const launchOpts = { headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] };
             const sysBrowser = findSystemBrowser();
             if (sysBrowser) launchOpts.executablePath = sysBrowser;
-            const browserCv = await puppeteerCv.launch(launchOpts);
-            const pageCv = await browserCv.newPage();
-            await pageCv.setContent(payload.html, { waitUntil: 'networkidle0' });
-            const pdfCvBuffer = await pageCv.pdf({
-                format: 'A4',
-                printBackground: true,
-                preferCSSPageSize: true,
-                margin: { top: 0, right: 0, bottom: 0, left: 0 }
-            });
-            await browserCv.close();
-            fs.writeFileSync(payload.filePath, pdfCvBuffer);
-            return { success: true, filePath: payload.filePath };
+            let browserCv = null;
+            try {
+                browserCv = await puppeteerCv.launch(launchOpts);
+                const pageCv = await browserCv.newPage();
+                await pageCv.setContent(payload.html, { waitUntil: ['load', 'domcontentloaded'], timeout: 60000 });
+                await pageCv.evaluate(() => document.fonts ? document.fonts.ready : Promise.resolve()).catch(() => {});
+                const pdfCvBuffer = await pageCv.pdf({
+                    format: 'A4',
+                    printBackground: true,
+                    preferCSSPageSize: true,
+                    margin: { top: 0, right: 0, bottom: 0, left: 0 }
+                });
+                fs.writeFileSync(toFsPath(payload.filePath), pdfCvBuffer);
+                return { success: true, filePath: payload.filePath };
+            } finally {
+                if (browserCv) { try { await browserCv.close(); } catch (_) {} }
+            }
         }
 
         // Presentation operations
@@ -722,52 +780,46 @@ async function handleIpc(channel, payload) {
             return presentationWindowOpen;
 
         case 'save-presentation-html':
-            fs.writeFileSync(payload.filePath, payload.html, 'utf-8');
+            if (!payload.filePath || !isSafeUserPath(payload.filePath)) return { success: false, error: 'Access denied: unsafe path' };
+            fs.writeFileSync(toFsPath(payload.filePath), payload.html, 'utf-8');
             return { success: true, filePath: payload.filePath };
 
         case 'export-presentation-pdf': {
+            if (!payload.filePath || !isSafeUserPath(payload.filePath)) return { success: false, error: 'Access denied: unsafe path' };
             const puppeteerPres = require('puppeteer');
-            const launchOpts = {
-                headless: true,
-                args: ['--no-sandbox', '--disable-setuid-sandbox']
-            };
+            const launchOpts = { headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] };
             const sysBrowser = findSystemBrowser();
             if (sysBrowser) launchOpts.executablePath = sysBrowser;
-            const browserPres = await puppeteerPres.launch(launchOpts);
-            const pagePres = await browserPres.newPage();
-            
-            const pdfHtml = payload.html.replace(/<body([^>]*)>/i, (match, attrs) => {
-                if (/class=/i.test(attrs)) {
-                    return `<body${attrs.replace(/class=("|')(.*?)\1/i, (original, quote, classes) => `class=${quote}${classes} print-layout pdf-export${quote}`)}>`;
-                }
-                return `<body${attrs} class="print-layout pdf-export">`;
-            });
-            
-            await pagePres.setViewport({ width: 1920, height: 1080 });
-            await pagePres.setContent(pdfHtml, { waitUntil: 'networkidle0' });
-            await pagePres.evaluate(() => new Promise((resolve) => {
-                if (window.presentationRenderStatus === 'complete' || document.body.classList.contains('rendering-complete')) {
-                    resolve(true);
-                    return;
-                }
-                window.addEventListener('presentation-render-complete', () => resolve(true), { once: true });
-                setTimeout(() => resolve(false), 15000);
-            }));
-            await new Promise(resolve => setTimeout(resolve, 300));
-            await pagePres.evaluate(() => {
-                if (typeof window.enablePresentationPrintLayout === 'function') {
-                    window.enablePresentationPrintLayout();
-                }
-            });
-            const pdfPresBuffer = await pagePres.pdf({
-                printBackground: true,
-                landscape: true,
-                preferCSSPageSize: true,
-                margin: { top: 0, right: 0, bottom: 0, left: 0 }
-            });
-            await browserPres.close();
-            fs.writeFileSync(payload.filePath, pdfPresBuffer);
-            return { success: true, filePath: payload.filePath };
+            let browserPres = null;
+            try {
+                browserPres = await puppeteerPres.launch(launchOpts);
+                const pagePres = await browserPres.newPage();
+                const pdfHtml = payload.html.replace(/<body([^>]*)>/i, (match, attrs) => {
+                    if (/class=/i.test(attrs)) {
+                        return `<body${attrs.replace(/class=("|')(.*?)\1/i, (original, quote, classes) => `class=${quote}${classes} print-layout pdf-export${quote}`)}>`;
+                    }
+                    return `<body${attrs} class="print-layout pdf-export">`;
+                });
+                await pagePres.setViewport({ width: 1920, height: 1080 });
+                await pagePres.setContent(pdfHtml, { waitUntil: ['load', 'domcontentloaded'], timeout: 60000 });
+                await pagePres.evaluate(() => new Promise((resolve) => {
+                    if (window.presentationRenderStatus === 'complete' || document.body.classList.contains('rendering-complete')) { resolve(true); return; }
+                    window.addEventListener('presentation-render-complete', () => resolve(true), { once: true });
+                    setTimeout(() => resolve(false), 15000);
+                }));
+                await new Promise(resolve => setTimeout(resolve, 300));
+                await pagePres.evaluate(() => { if (typeof window.enablePresentationPrintLayout === 'function') window.enablePresentationPrintLayout(); });
+                const pdfPresBuffer = await pagePres.pdf({
+                    printBackground: true,
+                    landscape: true,
+                    preferCSSPageSize: true,
+                    margin: { top: 0, right: 0, bottom: 0, left: 0 }
+                });
+                fs.writeFileSync(toFsPath(payload.filePath), pdfPresBuffer);
+                return { success: true, filePath: payload.filePath };
+            } finally {
+                if (browserPres) { try { await browserPres.close(); } catch (_) {} }
+            }
         }
 
         case 'export-presentation-pptx': {
@@ -803,47 +855,47 @@ async function handleIpc(channel, payload) {
 
         // General PDF Generation via Puppeteer
         case 'export-pdf': {
+            if (!payload.filePath || !isSafeUserPath(payload.filePath)) return { success: false, error: 'Access denied: unsafe path' };
             const puppeteer = require('puppeteer');
-            const launchOpts = {
-                headless: true,
-                args: ['--no-sandbox', '--disable-setuid-sandbox']
-            };
+            const launchOpts = { headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] };
             const sysBrowser = findSystemBrowser();
             if (sysBrowser) launchOpts.executablePath = sysBrowser;
-            const browser = await puppeteer.launch(launchOpts);
-            const page = await browser.newPage();
-            await page.setContent(payload.html, { waitUntil: 'networkidle0' });
-            
-            const pdfBuffer = await page.pdf({
-                format: 'A4',
-                printBackground: true,
-                preferCSSPageSize: true
-            });
-            await browser.close();
-            fs.writeFileSync(payload.filePath, pdfBuffer);
-            return { success: true, filePath: payload.filePath };
+            let browser = null;
+            try {
+                browser = await puppeteer.launch(launchOpts);
+                const page = await browser.newPage();
+                await page.setContent(payload.html, { waitUntil: ['load', 'domcontentloaded'], timeout: 60000 });
+                await page.evaluate(() => document.fonts ? document.fonts.ready : Promise.resolve()).catch(() => {});
+                const pdfBuffer = await page.pdf({
+                    format: 'A4',
+                    printBackground: true,
+                    preferCSSPageSize: true
+                });
+                fs.writeFileSync(toFsPath(payload.filePath), pdfBuffer);
+                return { success: true, filePath: payload.filePath };
+            } finally {
+                if (browser) { try { await browser.close(); } catch (_) {} }
+            }
         }
 
         case 'export-mindmap-pdf': {
+            if (!payload.filePath || !isSafeUserPath(payload.filePath)) return { success: false, error: 'Access denied: unsafe path' };
             const puppeteerMm = require('puppeteer');
-            const launchOpts = {
-                headless: true,
-                args: ['--no-sandbox', '--disable-setuid-sandbox']
-            };
+            const launchOpts = { headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] };
             const sysBrowser = findSystemBrowser();
             if (sysBrowser) launchOpts.executablePath = sysBrowser;
-            const browserMm = await puppeteerMm.launch(launchOpts);
-            const pageMm = await browserMm.newPage();
-            const wrapperHtml = `<html><body style="margin:0;display:flex;justify-content:center;align-items:center;"><img src="${payload.imageData}" style="max-width:100%;max-height:100%;object-fit:contain;"/></body></html>`;
-            await pageMm.setContent(wrapperHtml, { waitUntil: 'networkidle0' });
-            const pdfMm = await pageMm.pdf({
-                format: 'A4',
-                printBackground: true,
-                landscape: true
-            });
-            await browserMm.close();
-            fs.writeFileSync(payload.filePath, pdfMm);
-            return { success: true, filePath: payload.filePath };
+            let browserMm = null;
+            try {
+                browserMm = await puppeteerMm.launch(launchOpts);
+                const pageMm = await browserMm.newPage();
+                const wrapperHtml = `<html><body style="margin:0;display:flex;justify-content:center;align-items:center;"><img src="${payload.imageData}" style="max-width:100%;max-height:100%;object-fit:contain;"/></body></html>`;
+                await pageMm.setContent(wrapperHtml, { waitUntil: ['load', 'domcontentloaded'], timeout: 30000 });
+                const pdfMm = await pageMm.pdf({ format: 'A4', printBackground: true, landscape: true });
+                fs.writeFileSync(toFsPath(payload.filePath), pdfMm);
+                return { success: true, filePath: payload.filePath };
+            } finally {
+                if (browserMm) { try { await browserMm.close(); } catch (_) {} }
+            }
         }
 
         // Path & Directory utilities
@@ -861,7 +913,7 @@ async function handleIpc(channel, payload) {
             return { success: true, path: exPath };
 
         case 'get-package-data':
-            return { success: true, data: { name: 'MarkDD Editor', version: packageData.version || '2.5.0', tauriVersion: '2.11.3', description: packageData.description || 'A fully-featured Markdown editor', author: packageData.author || 'MarkDD Team' } };
+            return { success: true, data: { name: 'MarkDD Editor', version: packageData.version || '2.5.1', tauriVersion: '2.11.3', description: packageData.description || 'A fully-featured Markdown editor', author: packageData.author || 'MarkDD Team' } };
 
         case 'read-license':
             const lic = fs.readFileSync(path.join(__dirname, '../../LICENSE'), 'utf-8');
@@ -913,6 +965,7 @@ async function handleIpc(channel, payload) {
             // Returns a data-URI for a local image so the renderer can embed it
             const imgPath = payload.filePath || payload.path || payload;
             if (!imgPath) return { success: false, error: 'No path provided' };
+            if (!isSafeUserPath(imgPath)) return { success: false, error: 'Access denied: unsafe path' };
             try {
                 const ext = path.extname(imgPath).toLowerCase();
                 const mimes = {
@@ -925,7 +978,7 @@ async function handleIpc(channel, payload) {
                     '.bmp':  'image/bmp',
                 };
                 const mime = mimes[ext] || 'image/png';
-                const data = fs.readFileSync(imgPath);
+                const data = fs.readFileSync(toFsPath(imgPath));
                 const base64 = data.toString('base64');
                 const dataUri = `data:${mime};base64,${base64}`;
                 // Also provide the HTTP URL alternative

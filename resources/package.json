@@ -1,6 +1,6 @@
 {
   "name": "markdd-editor",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "description": "A fully-featured Markdown editor with MarkText features, VS Code MPE capabilities, markmap integration, TikZ/CircuiTikZ rendering, Beamer-style presentations, and complete book publishing system",
   "main": "src/main/main.js",
   "homepage": "./",
@@ -35,7 +35,8 @@
       "node_modules/marked",
       "node_modules/**/node-tikzjax/**",
       "node_modules/**/tikzjax/**",
-      "src/templates/thesis/**"
+      "src/templates/thesis/**",
+      "src/renderer/vendor/**"
     ],
     "directories": {
       "output": "dist-final"

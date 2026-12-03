@@ -807,7 +807,7 @@ class MarkdownRenderer {
             // Regular image rendering (resolve local/relative paths consistently in Electron and Tauri)
             let resolvedSrc = href || '';
             if (resolvedSrc && typeof window !== 'undefined' && window.MarkDDBridge && typeof window.MarkDDBridge.resolveImageUrl === 'function') {
-                const currentFile = window.app && window.app.editor && window.app.editor.currentFile;
+                const appRef = window.app || window.markddApp; const currentFile = appRef && appRef.editor && appRef.editor.currentFile;
                 resolvedSrc = window.MarkDDBridge.resolveImageUrl(resolvedSrc, currentFile);
             }
             const altText = text || '';
@@ -1689,7 +1689,19 @@ class MarkdownRenderer {
             .replace(/(href|src|xlink:href|action|formaction)\s*=\s*(["'])\s*(?:javascript:|vbscript:|data:text\/html)[^"']*\2/gi, '$1=$2#$2');
     }
 
+    syncLibraries() {
+        if (typeof window === 'undefined') return;
+        if (window.katex && (!this.katex || !this.katex.version)) this.katex = window.katex;
+        if (window.MathJax && !this.mathjax) this.mathjax = window.MathJax;
+        if (window.hljs && !this.hljs) this.hljs = window.hljs;
+        if (window.mermaid && !this.mermaid) {
+            this.mermaid = window.mermaid;
+            try { if (typeof this.initializeMermaid === 'function') this.initializeMermaid(); } catch (_) {}
+        }
+    }
+
     async render(markdown, options = {}) {
+        this.syncLibraries();
         // Always sync late-loaded math libraries from window before rendering
         if (!this.katex && typeof window !== 'undefined' && window.katex) {
             this.katex = window.katex;

@@ -33,13 +33,16 @@ class TabManager {
      * @param {boolean} options.switchTo - Switch to this tab immediately (default: true)
      * @returns {string} - Tab ID
      */
-    createTab(options = {}) {
+    createTab(options = {}, positionalContent = undefined, positionalFilepath = null) {
+        const normalizedOpts = (typeof options === 'string')
+            ? { title: options, content: typeof positionalContent === 'string' ? positionalContent : '', filepath: positionalFilepath, switchTo: true }
+            : (options || {});
         const {
             title = `Untitled-${this.nextTabId}`,
             content = '',
             filepath = null,
             switchTo = true
-        } = options;
+        } = normalizedOpts;
 
         // Check max tabs limit
         if (this.tabs.size >= this.maxTabs) {

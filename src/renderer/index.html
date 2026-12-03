@@ -725,7 +725,7 @@
                             </div>
                             <div class="setting-group version-info">
                                 <label>Version:</label>
-                                <span id="app-version">v2.5.0</span>
+                                <span id="app-version">v2.5.1</span>
                             </div>
                         </div>
                     </div>
@@ -1023,6 +1023,7 @@
                     
                     // Initialize the main app - tabs will appear immediately
                     window.markddApp = new MarkDDApp();
+                    window.app = window.markddApp;
                     console.log('[Main] MarkDDApp instantiation completed - UI should be visible now');
                 };
                 appScript.onerror = () => {
@@ -1049,6 +1050,17 @@
                         console.warn('[Main] Library loading timed out - some features may load later');
                     } else if (librariesLoaded > 0) {
                         console.log(`[Main] ${librariesLoaded} libraries loaded successfully in background`);
+                        try {
+                            const appInst = window.markddApp || window.app;
+                            if (appInst && appInst.renderer && typeof appInst.renderer.syncLibraries === 'function') {
+                                appInst.renderer.syncLibraries();
+                            }
+                            if (appInst && appInst.preview && appInst.editor && appInst.editor.getContent()) {
+                                appInst.preview.refresh(true);
+                            }
+                        } catch (refreshErr) {
+                            console.warn('[Main] Post-library preview refresh warning:', refreshErr);
+                        }
                     } else {
                         console.warn('[Main] Library loading completed with issues');
                     }

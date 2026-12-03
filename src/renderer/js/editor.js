@@ -594,37 +594,37 @@ Hello LaTeX!
     }
 
     async save() {
+        this.lastSaveError = null;
+        this.lastSaveCanceled = false;
+        this.lastSaveReadOnly = false;
         try {
             const bridge = (typeof window !== 'undefined' && window.MarkDDBridge) ? window.MarkDDBridge : null;
             let result = null;
             if (bridge) {
-                result = await bridge.invoke('save-file', {
-                    filePath: this.currentFile,
-                    content: this.content
-                });
+                result = await bridge.invoke('save-file', { filePath: this.currentFile, content: this.content });
             } else if (typeof require !== 'undefined') {
                 const { ipcRenderer } = require('electron');
-                result = await ipcRenderer.invoke('save-file', {
-                    filePath: this.currentFile,
-                    content: this.content
-                });
+                result = await ipcRenderer.invoke('save-file', { filePath: this.currentFile, content: this.content });
             }
-            
             if (result && result.success) {
                 this.currentFile = result.filePath;
                 this.setModified(false);
                 this.updateStatus();
-                this.clearAutosaveTimer(); // Clear autosave timer since file is saved
+                this.clearAutosaveTimer();
                 return true;
-            } else {
-                if (result && result.canceled) {
-                    console.log('Save canceled by user');
-                } else {
-                    console.error('Save failed:', result ? result.error : 'Unknown error');
-                }
+            }
+            if (result && result.canceled) {
+                this.lastSaveCanceled = true;
+                console.log('Save canceled by user');
                 return false;
             }
+            this.lastSaveError = (result && result.error) ? result.error : 'Unknown error';
+            this.lastSaveReadOnly = !!(result && (result.readOnly || /EPERM|EACCES|EROFS|read-only|permission denied/i.test(this.lastSaveError)));
+            console.error('Save failed:', this.lastSaveError);
+            return false;
         } catch (error) {
+            this.lastSaveError = error.message;
+            this.lastSaveReadOnly = /EPERM|EACCES|EROFS|read-only|permission denied/i.test(error.message || '');
             console.error('Save error:', error);
             return false;
         }
@@ -654,9 +654,12 @@ Hello LaTeX!
                 console.log('[Editor] Autosave completed successfully');
                 // Show subtle notification
                 this.showNotification('Autosaved', 'success', 2000);
+            } else if (this.lastSaveReadOnly) {
+                console.warn('[Editor] Autosave paused: file is read-only (e.g. opened from a ZIP/temp folder)');
+                this.clearAutosaveTimer();
+                this.showNotification('File is read-only — use Save As to save a copy', 'warning', 4000);
             } else {
                 console.warn('[Editor] Autosave failed');
-                // Reschedule autosave on failure
                 this.scheduleAutosave();
             }
         } catch (error) {
@@ -1643,7 +1646,7 @@ Press [[Ctrl+S]] to save, [[Ctrl+O]] to open, and [[Ctrl+N]] to create a new fil
 
 *This showcase demonstrates the comprehensive capabilities of MarkDD Editor. Every feature shown here is fully functional and ready to use!*
 
-**Version**: 2.5.0  
+**Version**: 2.5.1  
 **Last Updated**: 2026-10-26  
 **License**: MIT`;
     }

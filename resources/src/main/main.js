@@ -4,6 +4,29 @@ const url = require('url');
 const fs = require('fs');
 const { getVersion } = require('../version');
 const { BookEngine } = require('../common/book-engine');
+const { toFsPath, isSafeFilesystemPath, isReadOnlyError } = require('../common/path-utils');
+
+function findSystemBrowser() {
+  const paths = process.platform === 'win32' ? [
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
+  ] : process.platform === 'darwin' ? [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+  ] : [
+    '/usr/bin/google-chrome',
+    '/usr/bin/chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser'
+  ];
+  for (const p of paths) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return null;
+}
 
 let mainWindow;
 let currentFile = null;
@@ -24,7 +47,7 @@ function extractFilePath(rawArg, baseDir = null) {
     const resolved = path.isAbsolute(clean)
       ? clean
       : (baseDir ? path.resolve(baseDir, clean) : path.resolve(clean));
-    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+    const fsResolved = toFsPath(resolved); if (fs.existsSync(fsResolved) && fs.statSync(fsResolved).isFile()) {
       return resolved;
     }
   } catch (err) {
@@ -195,8 +218,10 @@ function createWindow() {
   mainWindow.webContents.on('did-finish-load', () => {
     logInfo('Main', 'Renderer finished loading');
     if (fileToOpen) {
-      logInfo('Main', `did-finish-load sending fileToOpen: ${fileToOpen}`);
-      mainWindow.webContents.send('open-file-from-system', fileToOpen);
+      const pendingFile = fileToOpen;
+      fileToOpen = null;
+      logInfo('Main', `did-finish-load sending fileToOpen: ${pendingFile}`);
+      mainWindow.webContents.send('open-file-from-system', pendingFile);
     }
   });
 
@@ -896,13 +921,7 @@ ipcMain.handle('toggle-devtools', async () => {
 });
 
 function isSafeElectronPath(targetPath) {
-  if (!targetPath || typeof targetPath !== 'string' || targetPath.includes('\0')) return false;
-  const normalized = path.resolve(targetPath).replace(/\\/g, '/').toLowerCase();
-  const allowedRoots = [app && typeof app.getAppPath === 'function' ? app.getAppPath() : null, process.resourcesPath]
-    .filter(Boolean).map(r => path.resolve(r).replace(/\\/g, '/').toLowerCase());
-  if (allowedRoots.some(r => normalized === r || normalized.startsWith(r + '/'))) return true;
-  const forbidden = ['/windows/', '/program files/', '/program files (x86)/', '/.ssh/', '/.gnupg/', '/.aws/'];
-  return !forbidden.some(prefix => normalized.includes(prefix));
+  return isSafeFilesystemPath(targetPath, [app && typeof app.getAppPath === 'function' ? app.getAppPath() : null, process.resourcesPath]);
 }
 // IPC handlers
 ipcMain.handle('save-file', async (event, { filePath, content }) => {
@@ -911,7 +930,7 @@ ipcMain.handle('save-file', async (event, { filePath, content }) => {
       if (!isSafeElectronPath(filePath)) {
         return { success: false, error: 'Access denied: restricted system or credential path' };
       }
-      fs.writeFileSync(filePath, content, 'utf-8');
+      fs.writeFileSync(toFsPath(filePath), content, 'utf-8');
       currentFile = filePath;
       return { success: true, filePath };
     } else {
@@ -921,16 +940,15 @@ ipcMain.handle('save-file', async (event, { filePath, content }) => {
           { name: 'All Files', extensions: ['*'] }
         ]
       });
-
-      if (!result.canceled) {
-        fs.writeFileSync(result.filePath, content, 'utf-8');
+      if (!result.canceled && result.filePath) {
+        fs.writeFileSync(toFsPath(result.filePath), content, 'utf-8');
         currentFile = result.filePath;
         return { success: true, filePath: result.filePath };
       }
+      return { success: false, canceled: true };
     }
-    return { success: false };
   } catch (error) {
-    return { success: false, error: error.message };
+    return { success: false, error: error.message, code: error.code, readOnly: isReadOnlyError(error) };
   }
 });
 
@@ -993,105 +1011,64 @@ ipcMain.handle('export-html', async (event, { html, fileName }) => {
         { name: 'All Files', extensions: ['*'] }
       ]
     });
-
-    if (!result.canceled) {
-      fs.writeFileSync(result.filePath, html, 'utf-8');
+    if (!result.canceled && result.filePath) {
+      fs.writeFileSync(toFsPath(result.filePath), html, 'utf-8');
       return { success: true, filePath: result.filePath };
     }
-    return { success: false };
+    return { success: false, canceled: true };
   } catch (error) {
     return { success: false, error: error.message };
   }
 });
 
 ipcMain.handle('export-mindmap-pdf', async (event, { imageData, fileName }) => {
+  let browser = null;
+  let pdfWindow = null;
+  let tempHtmlPath = null;
   try {
     logInfo('Mindmap PDF', `Starting mindmap PDF export: ${fileName}`);
-    
-    // Show save dialog
-    const result = await dialog.showSaveDialog({
+    const result = await dialog.showSaveDialog(mainWindow, {
       title: 'Export Mindmap as PDF',
       defaultPath: fileName,
-      filters: [
-        { name: 'PDF Files', extensions: ['pdf'] }
-      ]
+      filters: [{ name: 'PDF Files', extensions: ['pdf'] }]
     });
-    
     if (result.canceled || !result.filePath) {
-      return { success: false, error: 'Export cancelled by user' };
+      return { success: false, canceled: true };
     }
-    
     const savePath = result.filePath;
-    logInfo('Mindmap PDF', `Target path: ${savePath}`);
-    
-    // Use Puppeteer to create PDF from PNG
-    const puppeteer = require('puppeteer');
-    
-    const browser = await puppeteer.launch({
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox']
-    });
-    
-    const page = await browser.newPage();
-    
-    // Create HTML with centered image
-    const htmlContent = `
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <style>
-          * { margin: 0; padding: 0; box-sizing: border-box; }
-          body { 
-            display: flex; 
-            justify-content: center; 
-            align-items: center; 
-            min-height: 100vh;
-            background: white;
-          }
-          img { 
-            max-width: 100%; 
-            max-height: 100vh; 
-            object-fit: contain;
-          }
-        </style>
-      </head>
-      <body>
-        <img src="${imageData}" alt="Mind Map">
-      </body>
-      </html>
-    `;
-    
-    await page.setContent(htmlContent, { waitUntil: 'networkidle0' });
-    
-    // Wait for image to load
-    await page.waitForSelector('img', { timeout: 5000 });
-    await page.evaluate(() => new Promise(resolve => {
-      const img = document.querySelector('img');
-      if (img.complete) {
-        resolve();
-      } else {
-        img.onload = resolve;
-        img.onerror = resolve;
-      }
-    }));
-    
-    // Generate PDF
-    await page.pdf({
-      path: savePath,
-      format: 'A4',
-      landscape: true,
-      margin: { top: '10mm', right: '10mm', bottom: '10mm', left: '10mm' },
-      printBackground: true
-    });
-    
-    await browser.close();
-    
-    logInfo('Mindmap PDF', `PDF exported successfully to: ${savePath}`);
+    const htmlContent = `<!DOCTYPE html><html><head><style>*{margin:0;padding:0;box-sizing:border-box;}body{display:flex;justify-content:center;align-items:center;min-height:100vh;background:white;}img{max-width:100%;max-height:100vh;object-fit:contain;}</style></head><body><img src="${imageData}" alt="Mind Map"></body></html>`;
+    let exported = false;
+    try {
+      const puppeteer = require('puppeteer');
+      const launchOpts = { headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] };
+      const sysBrowser = findSystemBrowser();
+      if (sysBrowser) launchOpts.executablePath = sysBrowser;
+      browser = await puppeteer.launch(launchOpts);
+      const page = await browser.newPage();
+      await page.setContent(htmlContent, { waitUntil: ['load', 'domcontentloaded'], timeout: 30000 });
+      const pdfBuf = await page.pdf({ format: 'A4', landscape: true, printBackground: true, margin: { top: '10mm', right: '10mm', bottom: '10mm', left: '10mm' } });
+      await fs.promises.writeFile(toFsPath(savePath), pdfBuf);
+      exported = true;
+    } catch (pErr) {
+      logInfo('Mindmap PDF', `Puppeteer fallback to BrowserWindow: ${pErr.message}`);
+    }
+    if (!exported) {
+      pdfWindow = new BrowserWindow({ width: 1280, height: 900, show: false, webPreferences: { nodeIntegration: false, contextIsolation: true, webSecurity: false } });
+      tempHtmlPath = path.join(app.getPath('temp'), `mdd-mindmap-${Date.now()}.html`);
+      await fs.promises.writeFile(tempHtmlPath, htmlContent, 'utf-8');
+      await pdfWindow.loadURL(url.pathToFileURL(tempHtmlPath).href);
+      await new Promise(r => setTimeout(r, 300));
+      const pdfBuf = await pdfWindow.webContents.printToPDF({ landscape: true, printBackground: true, pageSize: 'A4', marginsType: 0 });
+      await fs.promises.writeFile(toFsPath(savePath), pdfBuf);
+    }
     return { success: true, filePath: savePath };
-    
   } catch (error) {
-    logError('Mindmap PDF', `PDF export failed: ${error.message}`);
+    logError('Mindmap PDF', `Mindmap PDF export failed: ${error.message}`);
     return { success: false, error: error.message };
+  } finally {
+    if (browser) { try { await browser.close(); } catch (_) {} }
+    if (pdfWindow && !pdfWindow.isDestroyed()) { pdfWindow.close(); }
+    if (tempHtmlPath && fs.existsSync(tempHtmlPath)) { try { await fs.promises.unlink(tempHtmlPath); } catch (_) {} }
   }
 });
 
@@ -1129,11 +1106,12 @@ ipcMain.handle('export-pdf', async (event, { fileName, html, devAutoSavePath }) 
         sandbox: false,
         nodeIntegration: false,
         contextIsolation: true,
+        webSecurity: false,
         zoomFactor: 1.0
       }
     });
 
-    const tempHtmlPath = path.join(path.dirname(targetPath), `.temp-export-${Date.now()}.html`);
+    const tempHtmlPath = path.join(app.getPath('temp'), `mdd-export-${Date.now()}.html`);
 
     try {
       const augmentedHtml = html.replace(/<body([^>]*)>/i, (match, attrs = '') => {
@@ -1156,7 +1134,7 @@ ipcMain.handle('export-pdf', async (event, { fileName, html, devAutoSavePath }) 
         pageSize: 'A4'
       });
 
-      await fs.promises.writeFile(targetPath, pdfBuffer);
+      await fs.promises.writeFile(toFsPath(targetPath), pdfBuffer);
     } finally {
       if (fs.existsSync(tempHtmlPath)) {
         try { await fs.promises.unlink(tempHtmlPath); } catch (err) {}
@@ -1187,7 +1165,7 @@ ipcMain.handle('export-pdf', async (event, { fileName, html, devAutoSavePath }) 
       });
       
       if (result.canceled || !result.filePath) {
-        return { success: false, error: 'Export cancelled by user' };
+        return { success: false, canceled: true };
       }
       savePath = result.filePath;
     }
@@ -1203,7 +1181,9 @@ ipcMain.handle('export-pdf', async (event, { fileName, html, devAutoSavePath }) 
 
     if (puppeteer) {
       try {
+        const sysBrowser = findSystemBrowser();
         browser = await puppeteer.launch({
+          ...(sysBrowser ? { executablePath: sysBrowser } : {}),
           headless: true,
           args: [
             '--no-sandbox',
@@ -1216,9 +1196,9 @@ ipcMain.handle('export-pdf', async (event, { fileName, html, devAutoSavePath }) 
         const page = await browser.newPage();
         await page.setViewport({ width: 1200, height: 800, deviceScaleFactor: 2 });
         
-        tempHtmlPathForPuppeteer = path.join(path.dirname(savePath), `.temp-export-puppeteer-${Date.now()}.html`);
+        tempHtmlPathForPuppeteer = path.join(app.getPath('temp'), `mdd-export-p-${Date.now()}.html`);
         await fs.promises.writeFile(tempHtmlPathForPuppeteer, html, 'utf-8');
-        await page.goto('file:///' + tempHtmlPathForPuppeteer.replace(/\\/g, '/'), { waitUntil: ['networkidle0', 'load'], timeout: 60000 });
+        await page.goto(url.pathToFileURL(tempHtmlPathForPuppeteer).href, { waitUntil: ['load', 'domcontentloaded'], timeout: 60000 });
         
         await page.evaluate(() => {
           return new Promise((resolve) => {
@@ -1229,14 +1209,14 @@ ipcMain.handle('export-pdf', async (event, { fileName, html, devAutoSavePath }) 
             }
           });
         });
-        await page.pdf({
-          path: savePath,
+        const pdfBufP = await page.pdf({
           format: 'A4',
           margin: { top: '20mm', right: '20mm', bottom: '20mm', left: '20mm' },
           printBackground: true,
           preferCSSPageSize: false,
           displayHeaderFooter: false
         });
+        await fs.promises.writeFile(toFsPath(savePath), pdfBufP);
       } catch (puppeteerErr) {
         logInfo('PDF', `Puppeteer run failed (${puppeteerErr.message}), falling back to BrowserWindow printToPDF`);
         if (browser) {
@@ -1416,7 +1396,7 @@ ipcMain.handle('read-file', async (event, payload) => {
     if (!isSafeElectronPath(cleanPath)) {
       return { success: false, error: 'Access denied: restricted system or credential path' };
     }
-    const content = fs.readFileSync(cleanPath, 'utf8');
+    const content = fs.readFileSync(toFsPath(cleanPath), 'utf8');
     return { success: true, content, filePath: cleanPath };
   } catch (error) {
     return { success: false, error: error.message };
@@ -1438,7 +1418,7 @@ ipcMain.handle('fs-read-file', async (event, payload) => {
     if (!isSafeElectronPath(cleanPath)) {
       throw new Error('Access denied: restricted system or credential path');
     }
-    return fs.readFileSync(cleanPath, 'utf8');
+    return fs.readFileSync(toFsPath(cleanPath), 'utf8');
   } catch (error) {
     throw new Error(`Failed to read file: ${error.message}`);
   }
@@ -1450,7 +1430,7 @@ ipcMain.handle('create-file', async (event, parentPath, fileName) => {
     if (!isSafeElectronPath(filePath)) {
       throw new Error('Access denied: restricted system or credential path');
     }
-    fs.writeFileSync(filePath, '');
+    fs.writeFileSync(toFsPath(filePath), '');
     return { success: true, filePath };
   } catch (error) {
     throw new Error(`Failed to create file: ${error.message}`);
@@ -1463,7 +1443,7 @@ ipcMain.handle('create-folder', async (event, parentPath, folderName) => {
     if (!isSafeElectronPath(folderPath)) {
       throw new Error('Access denied: restricted system or credential path');
     }
-    fs.mkdirSync(folderPath);
+    fs.mkdirSync(toFsPath(folderPath));
     return { success: true, folderPath };
   } catch (error) {
     throw new Error(`Failed to create folder: ${error.message}`);
@@ -1473,7 +1453,7 @@ ipcMain.handle('create-folder', async (event, parentPath, folderName) => {
 // New enhanced file operations
 ipcMain.handle('read-directory', async (event, dirPath) => {
   try {
-    const items = fs.readdirSync(dirPath, { withFileTypes: true });
+    const items = fs.readdirSync(toFsPath(dirPath), { withFileTypes: true });
     const files = items.map(item => ({
       name: item.name,
       path: path.join(dirPath, item.name),
@@ -2003,7 +1983,7 @@ ipcMain.handle('save-presentation-html', async (event, { html, title }) => {
       return { success: false, canceled: true };
     }
 
-    await fs.promises.writeFile(result.filePath, html, 'utf-8');
+    await fs.promises.writeFile(toFsPath(result.filePath), html, 'utf-8');
     logInfo('Presentation', `HTML presentation saved to ${result.filePath}`);
 
     return { success: true, filePath: result.filePath };
@@ -2040,6 +2020,7 @@ ipcMain.handle('export-presentation-pdf', async (event, { html, title, slideCoun
       webPreferences: {
         nodeIntegration: false,
         contextIsolation: true,
+        webSecurity: false,
         zoomFactor: 1.0 // Ensure 100% zoom
       }
     });
@@ -2052,7 +2033,7 @@ ipcMain.handle('export-presentation-pdf', async (event, { html, title, slideCoun
       return `<body${attrs} class="print-layout pdf-export">`;
     });
     
-    tempPresentationHtmlPath = path.join(path.dirname(result.filePath), `.temp-presentation-${Date.now()}.html`);
+    tempPresentationHtmlPath = path.join(app.getPath('temp'), `mdd-pres-${Date.now()}.html`);
     await fs.promises.writeFile(tempPresentationHtmlPath, pdfHtml, 'utf-8');
     
     // Load the presentation HTML from the temporary file safely using file URL
@@ -2104,7 +2085,7 @@ ipcMain.handle('export-presentation-pdf', async (event, { html, title, slideCoun
     });
 
     // Save PDF file
-    await fs.promises.writeFile(result.filePath, pdfData);
+    await fs.promises.writeFile(toFsPath(result.filePath), pdfData);
 
     try {
       await pdfWindow.webContents.executeJavaScript(`
@@ -2135,11 +2116,11 @@ ipcMain.handle('export-presentation-pdf', async (event, { html, title, slideCoun
 });
 
 // Offload PowerPoint export compilation to Node main process to avoid renderer locks
-ipcMain.handle('export-presentation-pptx', async (event, { markdown, filePath, currentFileDir }) => {
+ipcMain.handle('export-presentation-pptx', async (event, { markdown, filePath, currentFileDir, renderedSlides }) => {
   try {
     logInfo('Presentation', `Exporting presentation to PPTX: ${filePath}`);
     const PPTXExporter = require('../renderer/js/pptx-exporter.js');
-    await PPTXExporter.exportCurrent(markdown, filePath, currentFileDir);
+    await PPTXExporter.exportCurrent(markdown, filePath, currentFileDir, renderedSlides);
     return { success: true };
   } catch (error) {
     logError('ExportPresentationPPTX', error);
@@ -2297,7 +2278,7 @@ ipcMain.handle('save-cv-html', async (event, { html, title }) => {
       return { success: false, canceled: true };
     }
 
-    await fs.promises.writeFile(result.filePath, html, 'utf-8');
+    await fs.promises.writeFile(toFsPath(result.filePath), html, 'utf-8');
     logInfo('CV', `HTML CV saved to ${result.filePath}`);
 
     return { success: true, filePath: result.filePath };
@@ -2333,11 +2314,12 @@ ipcMain.handle('export-cv-pdf', async (event, { html, title }) => {
       webPreferences: {
         nodeIntegration: false,
         contextIsolation: true,
+        webSecurity: false,
         zoomFactor: 1.0
       }
     });
 
-    tempCvHtmlPath = path.join(path.dirname(result.filePath), `.temp-cv-${Date.now()}.html`);
+    tempCvHtmlPath = path.join(app.getPath('temp'), `mdd-cv-${Date.now()}.html`);
     await fs.promises.writeFile(tempCvHtmlPath, html, 'utf-8');
     
     await pdfWindow.loadURL(url.pathToFileURL(tempCvHtmlPath).href);
@@ -2355,7 +2337,7 @@ ipcMain.handle('export-cv-pdf', async (event, { html, title }) => {
       displayHeaderFooter: false
     });
 
-    await fs.promises.writeFile(result.filePath, pdfData);
+    await fs.promises.writeFile(toFsPath(result.filePath), pdfData);
     logInfo('CV', `PDF CV saved to ${result.filePath}`);
 
     return { success: true, filePath: result.filePath };

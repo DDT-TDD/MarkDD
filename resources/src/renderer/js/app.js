@@ -153,26 +153,33 @@ class MarkDDApp {
         }
     }
     
+    async readTextFileSafely(filePath) {
+        const bridge = window.MarkDDBridge;
+        if (bridge && typeof bridge.invoke === 'function') {
+            try {
+                const res = await bridge.invoke('read-file', { filePath });
+                if (typeof res === 'string') return res;
+                if (res && res.success && typeof res.content === 'string') return res.content;
+            } catch (ipcErr) {
+                console.warn('[App] read-file IPC fallback to fs:', ipcErr.message);
+            }
+        }
+        if (bridge && bridge.fs && typeof bridge.fs.readFileSync === 'function') {
+            return bridge.fs.readFileSync(filePath, 'utf-8');
+        }
+        throw new Error('Unable to read file: ' + filePath);
+    }
+
     async checkStartupFile() {
         try {
             console.log('[App] checkStartupFile: Checking for startup file...');
-
             const bridge = window.MarkDDBridge;
 
-            // In Tauri mode there is no native file-open-from-system push event,
-            // but in Electron it is pushed via ipcRenderer.on.
-            // In Tauri mode or Electron mode listen for system push event if available
             if (bridge.ipcRenderer && typeof bridge.ipcRenderer.on === 'function') {
                 bridge.ipcRenderer.on('open-file-from-system', async (event, filePath) => {
                     console.log('[App] open-file-from-system event received:', filePath);
                     try {
-                        let content = null;
-                        if (bridge.fs && typeof bridge.fs.readFileSync === 'function') {
-                            content = bridge.fs.readFileSync(filePath, 'utf-8');
-                        } else {
-                            const res = await bridge.invoke('read-file', { filePath });
-                            content = typeof res === 'string' ? res : (res && res.content ? res.content : null);
-                        }
+                        const content = await this.readTextFileSafely(filePath);
                         if (typeof content === 'string') {
                             await this.openFile(filePath, content, true);
                         }
@@ -183,25 +190,17 @@ class MarkDDApp {
                 });
             }
 
-            // Wait for Node.js backend before making IPC calls
             if (window.MarkDDBackendReady) {
                 await window.MarkDDBackendReady;
             }
 
-            // Check for a startup file passed on the command line / file association
             const result = await bridge.invoke('get-startup-file');
             console.log('[App] checkStartupFile: IPC result:', result);
 
             if (result && result.success && result.filePath) {
                 console.log('[App] checkStartupFile: Opening startup file:', result.filePath);
                 try {
-                    let content = null;
-                    if (bridge.fs && typeof bridge.fs.readFileSync === 'function') {
-                        content = bridge.fs.readFileSync(result.filePath, 'utf-8');
-                    } else {
-                        const readRes = await bridge.invoke('read-file', { filePath: result.filePath });
-                        content = typeof readRes === 'string' ? readRes : (readRes && readRes.content ? readRes.content : null);
-                    }
+                    const content = await this.readTextFileSafely(result.filePath);
                     if (typeof content === 'string') {
                         await this.openFile(result.filePath, content, true);
                     }
@@ -213,20 +212,13 @@ class MarkDDApp {
                 console.log('[App] checkStartupFile: No startup file to open');
             }
 
-            // Polling loop for single-instance file open requests (e.g. double-clicking files when app is already open)
             if (!this._startupFilePoller) {
                 this._startupFilePoller = setInterval(async () => {
                     try {
                         const res = await bridge.invoke('get-startup-file');
                         if (res && res.success && res.filePath) {
                             console.log('[App] Received startup file via single-instance event:', res.filePath);
-                            let content = null;
-                            if (bridge.fs && typeof bridge.fs.readFileSync === 'function') {
-                                content = bridge.fs.readFileSync(res.filePath, 'utf-8');
-                            } else {
-                                const readRes = await bridge.invoke('read-file', { filePath: res.filePath });
-                                content = typeof readRes === 'string' ? readRes : (readRes && readRes.content ? readRes.content : null);
-                            }
+                            const content = await this.readTextFileSafely(res.filePath);
                             if (typeof content === 'string') {
                                 await this.openFile(res.filePath, content, true);
                             }
@@ -3765,7 +3757,7 @@ A: Verify files exist and contain matching text.
     openHelpDocument(title, content) {
         // Create a new tab with help content
         if (this.tabManager && this.tabManager.createTab) {
-            const tabId = this.tabManager.createTab(title + '.md', content);
+            const tabId = this.tabManager.createTab({ title: title + '.md', content, switchTo: true });
             this.tabManager.switchTab(tabId);
             if (this.editor) {
                 this.editor.setContent(content);
@@ -4612,54 +4604,64 @@ A: Verify files exist and contain matching text.
     }
 
     async saveFile() {
-        if (!this.editor) {
-            return false;
-        }
-        
+        if (!this.editor) return false;
         const success = await this.editor.save();
         if (success) {
-            // Mark active tab as saved if tab system is active
             if (this.tabManager) {
                 const activeTab = this.tabManager.getActiveTab();
                 if (activeTab) {
                     const currentFile = this.editor.getCurrentFile();
                     this.tabManager.markTabSaved(activeTab.id, currentFile);
-                    
-                    // Update tab title to reflect filename
                     if (currentFile) {
-                        const fileName = currentFile.split(/[\\\/ ]/).pop() || 'Untitled';
+                        const fileName = currentFile.split(/[/\\]/).pop() || 'Untitled';
                         this.tabManager.updateTabTitle(activeTab.id, fileName);
                         this.logInfo('App', 'Tab title updated to: ' + fileName);
                     }
-                    
                     this.logInfo('App', 'Tab marked as saved: ' + activeTab.id);
                 }
             }
             this.showMessage('File saved successfully');
             this.refreshCVPreview(false);
             this.refreshPresentationPreview(false);
-        } else {
-            this.showError('Failed to save file');
+            return true;
         }
-        return success;
+        if (this.editor.lastSaveCanceled) {
+            return false;
+        }
+        if (this.editor.lastSaveReadOnly) {
+            this.showMessage('This file is read-only (e.g. opened from a ZIP/temp folder). Choose a new location to save.');
+            return await this.saveAsFile();
+        }
+        this.showError('Failed to save file' + (this.editor.lastSaveError ? ': ' + this.editor.lastSaveError : ''));
+        return false;
     }
 
     async saveAsFile() {
         if (this.editor) {
-            // Force save as by clearing current file
             const currentFile = this.editor.getCurrentFile();
             this.editor.currentFile = null;
-            
             const success = await this.editor.save();
-            
             if (!success) {
-                // Restore current file if save as failed
                 this.editor.currentFile = currentFile;
-                this.showError('Failed to save file');
+                if (!this.editor.lastSaveCanceled) {
+                    this.showError('Failed to save file' + (this.editor.lastSaveError ? ': ' + this.editor.lastSaveError : ''));
+                }
             } else {
+                const newFile = this.editor.getCurrentFile();
+                if (this.tabManager) {
+                    const activeTab = this.tabManager.getActiveTab();
+                    if (activeTab && newFile) {
+                        this.tabManager.markTabSaved(activeTab.id, newFile);
+                        const fileName = newFile.split(/[/\\]/).pop() || 'Untitled';
+                        this.tabManager.updateTabTitle(activeTab.id, fileName);
+                        this.updateStatusBarFilename(newFile, fileName);
+                    }
+                }
+                if (newFile) this.recordRecentFile(newFile);
                 this.showMessage('File saved successfully');
+                this.refreshCVPreview(false);
+                this.refreshPresentationPreview(false);
             }
-            
             return success;
         }
         return false;
@@ -5201,7 +5203,7 @@ Questions?
         console.log('[App] Creating new presentation tab...');
         
         // Create new tab via tab manager
-        const tabId = this.tabManager.createTab('Untitled Presentation.md', template);
+        const tabId = this.tabManager.createTab({ title: 'Untitled Presentation.md', content: template, switchTo: true });
         
         // Switch to the new tab
         this.tabManager.switchTab(tabId);
@@ -5292,7 +5294,7 @@ Questions?
             const pathMock = (typeof window !== 'undefined' && window.MarkDDBridge && window.MarkDDBridge.path) ? window.MarkDDBridge.path : (typeof require !== 'undefined' ? require('path') : null);
             const fileName = pathMock ? pathMock.basename(filePath).replace(/\.pptx$/i, '.md') : filePath.split(/[/\\]/).pop().replace(/\.pptx$/i, '.md');
             
-            const tabId = this.tabManager.createTab(fileName, markdown);
+            const tabId = this.tabManager.createTab({ title: fileName, content: markdown, switchTo: true });
             this.tabManager.switchTab(tabId);
             this.editor.setContent(markdown);
             
@@ -6575,7 +6577,7 @@ A highly skilled software architect with over 10 years of experience designing a
 `;
 
         console.log('[App] Creating new CV tab...');
-        const tabId = this.tabManager.createTab('Untitled CV.md', template);
+        const tabId = this.tabManager.createTab({ title: 'Untitled CV.md', content: template, switchTo: true });
         this.tabManager.switchTab(tabId);
         this.editor.setContent(template);
         if (this.preview) {
@@ -7801,15 +7803,14 @@ A passionate junior software engineer with solid foundations in computer science
         
         // Update editor content
         if (this.editor) {
-            this.editor.setValue(tabData.content || '');
-            
-            // Update editor's internal file tracking
+            // Update editor's internal file tracking BEFORE setValue so relative images resolve on first render
             if (tabData.filepath) {
                 this.editor.currentFile = tabData.filepath;
                 this.editor.isModified = false;
             } else {
                 this.editor.currentFile = null;
             }
+            this.editor.setValue(tabData.content || '');
             
             // Restore scroll position for the new tab after DOM updates
             const savedScrollTop = tabData.scrollTop || 0;
@@ -9187,7 +9188,7 @@ A passionate junior software engineer with solid foundations in computer science
         // Get package data dynamically from main process
         let packageData = {
             name: 'MarkDD Editor',
-            version: '2.5.0', // Fallback, will be replaced by main process
+            version: '2.5.1', // Fallback, will be replaced by main process
             description: 'A fully-featured Markdown editor',
             author: 'MarkDD Team'
         };
@@ -9228,14 +9229,14 @@ A passionate junior software engineer with solid foundations in computer science
                 } else if (isElectron) {
                     return { name: 'Application Shell (Electron)', version: packageData.electronVersion || ((typeof process !== 'undefined' && process.versions && process.versions.electron) ? process.versions.electron : '38.8.6') };
                 } else {
-                    return { name: 'Application Shell (Web Mode)', version: packageData.version || '2.5.0' };
+                    return { name: 'Application Shell (Web Mode)', version: packageData.version || '2.5.1' };
                 }
             }
             return lib;
         });
 
         const appTitle = (packageData.name === 'markdd-editor' || !packageData.name) ? 'MarkDD Editor' : packageData.name;
-        const appVer = packageData.version || '2.5.0';
+        const appVer = packageData.version || '2.5.1';
         let html = `<h2>${appTitle} v${appVer}</h2>
         <p>${packageData.description}</p>
         <p><strong>Author:</strong> ${packageData.author}</p>
@@ -9339,12 +9340,12 @@ A passionate junior software engineer with solid foundations in computer science
             }
             
             // Fallback: keep the "Loading..." text or set a default
-            versionElement.textContent = 'v2.5.0';
+            versionElement.textContent = 'v2.5.1';
         } catch (error) {
             console.error('Failed to populate version info:', error);
             const versionElement = document.getElementById('app-version');
             if (versionElement) {
-                versionElement.textContent = 'v2.5.0';
+                versionElement.textContent = 'v2.5.1';
             }
         }
     }

@@ -21,8 +21,18 @@
             return joined || '.';
         },
         resolve: (...args) => {
-            const joined = args.filter(Boolean).join('/').replace(/\\/g, '/').replace(/\/+/g, '/');
-            return joined || '.';
+            const raw = args.filter(Boolean).join('/').replace(/\\/g, '/');
+            if (!raw) return '.';
+            const driveMatch = raw.match(/^([A-Za-z]:)(\/|$)/);
+            const prefix = driveMatch ? driveMatch[1] + '/' : (raw.startsWith('/') ? '/' : '');
+            const rest = driveMatch ? raw.slice(driveMatch[0].length) : (raw.startsWith('/') ? raw.slice(1) : raw);
+            const stack = [];
+            for (const part of rest.split('/')) {
+                if (!part || part === '.') continue;
+                if (part === '..') { if (stack.length > 0 && stack[stack.length - 1] !== '..') stack.pop(); else if (!prefix) stack.push('..'); }
+                else stack.push(part);
+            }
+            return (prefix + stack.join('/')) || (prefix || '.');
         },
         dirname: (p) => {
             if (!p) return '.';
@@ -366,11 +376,34 @@
         getImageUrl: (absolutePath) => {
             if (!absolutePath) return '';
             if (isElectron) {
-                const norm = absolutePath.replace(/\\/g, '/');
+                const stripped = absolutePath.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '');
+                const norm = stripped.replace(/\\/g, '/');
                 if (/^file:\/\//i.test(norm)) return norm;
-                return norm.startsWith('/') ? ('file://' + encodeURI(norm)) : ('file:///' + encodeURI(norm));
+                const encoded = norm.split('/').map((seg, idx) => (idx === 0 && /^[a-zA-Z]:$/.test(seg)) ? seg : encodeURIComponent(seg)).join('/');
+                return norm.startsWith('/') ? ('file://' + encoded) : ('file:///' + encoded);
             }
             return appendToken(`${BASE}/fs/serve-image?path=${encodeURIComponent(absolutePath)}`);
+        },
+
+        /**
+         * Resolve a local vendor asset URL that works in preview windows AND Puppeteer PDF exports
+         * across both Electron (app.asar.unpacked) and Tauri (authenticated loopback /vendor/ endpoint).
+         */
+        getVendorUrl: (file) => {
+            const cleanFile = String(file || '').replace(/^\/+/, '');
+            if (!isElectron && (isTauri || (typeof window !== 'undefined' && window.location && /tauri\.localhost/i.test(window.location.hostname || '')))) {
+                return appendToken(`${BASE}/vendor/${cleanFile}`);
+            }
+            if (typeof window !== 'undefined' && window.location && window.location.href && !window.location.href.startsWith('about:')) {
+                try {
+                    let href = new URL('vendor/' + cleanFile, window.location.href).href;
+                    if (isElectron && href.includes('/app.asar/src/renderer/vendor/')) {
+                        href = href.replace('/app.asar/src/renderer/vendor/', '/app.asar.unpacked/src/renderer/vendor/');
+                    }
+                    return href;
+                } catch (_) {}
+            }
+            return 'vendor/' + cleanFile;
         },
 
         /**
@@ -390,7 +423,7 @@
                     localPath = localPath.slice(1);
                 }
             } else if (!/^[a-zA-Z]:[\\/]/.test(localPath) && !localPath.startsWith('/')) {
-                const docPath = currentFilePath || (typeof window !== 'undefined' && window.app && window.app.editor && window.app.editor.currentFile) || '';
+                const docPath = currentFilePath || (typeof window !== 'undefined' && ((window.app && window.app.editor && window.app.editor.currentFile) || (window.markddApp && window.markddApp.editor && window.markddApp.editor.currentFile))) || '';
                 if (docPath) {
                     const lastSep = Math.max(docPath.lastIndexOf('/'), docPath.lastIndexOf('\\'));
                     if (lastSep !== -1) {
@@ -749,7 +782,7 @@
 
             } catch (err) {
                 console.error(`[Bridge] IPC channel '${channel}' failed:`, err);
-                if (channel === 'get-package-data') return { success: true, data: { name: 'MarkDD Editor', version: '2.5.0', description: 'A fully-featured Markdown editor', author: 'MarkDD Team' } };
+                if (channel === 'get-package-data') return { success: true, data: { name: 'MarkDD Editor', version: '2.5.1', description: 'A fully-featured Markdown editor', author: 'MarkDD Team' } };
                 return { success: false, error: err.message };
             }
         },

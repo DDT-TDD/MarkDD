@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.1] - 2026-12-03
+
+### Fixed & Hardened (Security, Temp/ZIP Long-Path Preview, Saving & All-Mode Exports)
+- **Temp / ZIP / Long-Path Preview Reliability**:
+  - Added shared `src/common/path-utils.js` (`toFsPath()` with Windows `\\?\` extended-length path support for paths `>= 248` chars, `isSafeFilesystemPath()` allowing OS temp dirs & app roots, and `isReadOnlyError()`) across `main.js`, `preload.js`, `main-tauri.js`, and `src-tauri/src/lib.rs`.
+  - Fixed double percent-decoding in `main-tauri.js` (`/fs/*`), fixed `pathMock.resolve()` (`..` normalization) and per-segment URL encoding (`#`, `?`, `%`, spaces) in `bridge.js`, aliased `window.app = window.markddApp` in `index.html`, and triggered post-library preview refresh (`renderer.syncLibraries()` + `preview.refresh(true)`).
+- **Saving & Usability**:
+  - Handled read-only files (e.g. opened from Windows ZIP temp folders) by pausing autosave retry loops and automatically prompting **Save As** on save failure; fixed filename truncation on spaces and suppressed cancel error toasts.
+  - Updated `TabManager.createTab()` to accept both options objects and positional `(title, content)` args and fixed all 4 callers in `app.js` (`openHelpDocument`, `newPresentation`, `importPPTX`, `newCV`).
+- **All-Mode Export & Security Hardening**:
+  - Enforced `isAuthorizedRequest()` (`401 Unauthorized`) across every Tauri HTTP route except `/health`, enforced `isSafeUserPath()` across all IPC file handlers, and blocked path traversal on `/vendor/` and `activeBookServe`.
+  - Added Tauri `/vendor/` serving, `MarkDDBridge.getVendorUrl()`, and `src/renderer/vendor/**` `asarUnpack` so preview windows and Puppeteer PDF exports resolve offline assets reliably.
+  - Fixed `preview.js` corrupted MathJax `displayMath` (`$$`), cancel return values, `<title>`/error escaping, temp export file location (`app.getPath('temp')`), `url.pathToFileURL()`, Electron `export-presentation-pptx` `renderedSlides` forwarding, `export-mindmap-pdf` fallback, and Puppeteer `finally { browser.close(); }` cleanup.
+
+---
+
 ## [2.5.0] - 2026-11-15
 
 ### Fixed & Hardened (Cross-Platform Parity, Performance, Offline Assets & Security)

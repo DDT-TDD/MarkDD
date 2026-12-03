@@ -3,9 +3,10 @@ class Preview {
      * Re-render the preview with the current editor content.
      * Used for plugin enable/disable toggles.
      */
-    async refresh() {
+    async refresh(force = true) {
         const editorElement = document.getElementById('editor');
         if (!editorElement) return;
+        if (force) this.lastProcessedContent = null;
         const content = editorElement.value;
         await this.updatePreview(content);
     }
@@ -323,8 +324,10 @@ class Preview {
             } catch (renderError) {
                 console.error('[Preview] ERROR during rendering:', renderError);
                 console.error('[Preview] Error details:', renderError.stack);
+                this.lastProcessedContent = null;
                 if (this.element) {
-                    this.element.innerHTML = '<div class="preview-error">Rendering failed: ' + renderError.message + '</div>';
+                    const safeErrMsg = String(renderError && renderError.message ? renderError.message : renderError).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                    this.element.innerHTML = '<div class="preview-error">Rendering failed: ' + safeErrMsg + '</div>';
                 }
                 return;
             }
@@ -334,7 +337,7 @@ class Preview {
             await this.postProcess();
             console.log('[Preview] Post-processing completed');
 
-``            // Rebuild line-element map immediately after render + postProcess so alignment is always current
+            // Rebuild line-element map immediately after render + postProcess so alignment is always current
             this.lastLineElementMapRebuild = 0;
             this.rebuildLineElementMap();
             if (this.wysiwygEnabled) {
@@ -343,7 +346,6 @@ class Preview {
             if (this.syncScroll && this.scrollSyncEnabled) {
                 this.syncScrollFromEditor();
             }
-``
             // Dispatch update event
             this.dispatchUpdateEvent();
             console.log('[Preview] updatePreview completed successfully');
@@ -2061,26 +2063,25 @@ class Preview {
 
         // Sanitize final doc to remove any remaining currentColor references
         const sanitizedDoc = this._sanitizeExportHtmlString(doc);
+        const exportFileName = title.replace(/\.(md|markdown|mdown|mkd)$/i, '') + '.html';
         const bridge = (typeof window !== 'undefined' && window.MarkDDBridge) ? window.MarkDDBridge : null;
         if (bridge) {
-            const result = await bridge.invoke('export-html', {
-                html: sanitizedDoc,
-                fileName: title.replace(/\.md$/, '.html')
-            });
+            const result = await bridge.invoke('export-html', { html: sanitizedDoc, fileName: exportFileName });
             if (result && result.success) {
                 console.log('HTML exported successfully:', result.filePath);
                 return result.filePath;
             }
+            if (result && result.error && !result.canceled) throw new Error(result.error);
+            return null;
         } else if (typeof require !== 'undefined') {
             const { ipcRenderer } = require('electron');
-            const result = await ipcRenderer.invoke('export-html', {
-                html: sanitizedDoc,
-                fileName: title.replace(/\.md$/, '.html')
-            });
+            const result = await ipcRenderer.invoke('export-html', { html: sanitizedDoc, fileName: exportFileName });
             if (result && result.success) {
                 console.log('HTML exported successfully:', result.filePath);
                 return result.filePath;
             }
+            if (result && result.error && !result.canceled) throw new Error(result.error);
+            return null;
         }
         return sanitizedDoc;
     }
@@ -2154,30 +2155,27 @@ class Preview {
 
         // Sanitize final doc to remove any remaining currentColor references
         const sanitizedDoc = this._sanitizeExportHtmlString(doc);
+        const exportFileName = title.replace(/\.(md|markdown|mdown|mkd)$/i, '') + '.pdf';
         const bridge = (typeof window !== 'undefined' && window.MarkDDBridge) ? window.MarkDDBridge : null;
         if (bridge) {
-            const result = await bridge.invoke('export-pdf', {
-                html: sanitizedDoc,
-                fileName: title.replace(/\.md$/, '.pdf')
-            });
+            const result = await bridge.invoke('export-pdf', { html: sanitizedDoc, fileName: exportFileName });
             if (result && result.success) {
                 console.log('PDF exported successfully:', result.filePath);
                 return result.filePath;
-            } else if (result && result.error) {
-                throw new Error(result.error);
             }
+            if (result && result.canceled) return null;
+            if (result && result.error) throw new Error(result.error);
+            return null;
         } else if (typeof require !== 'undefined') {
             const { ipcRenderer } = require('electron');
-            const result = await ipcRenderer.invoke('export-pdf', {
-                html: sanitizedDoc,
-                fileName: title.replace(/\.md$/, '.pdf')
-            });
+            const result = await ipcRenderer.invoke('export-pdf', { html: sanitizedDoc, fileName: exportFileName });
             if (result && result.success) {
                 console.log('PDF exported successfully:', result.filePath);
                 return result.filePath;
-            } else if (result && result.error) {
-                throw new Error(result.error);
             }
+            if (result && result.canceled) return null;
+            if (result && result.error) throw new Error(result.error);
+            return null;
         }
         return sanitizedDoc;
     }
@@ -2185,15 +2183,16 @@ class Preview {
     // debugExportSample removed - use manual exportAsHTML() or the UI export workflow
 
     createHTMLDocument(content, title) {
-        const vUrl = (file) => (typeof window !== 'undefined' && window.location && window.location.href && !window.location.href.startsWith('about:'))
-            ? new URL('vendor/' + file, window.location.href).href
-            : ('vendor/' + file);
+        const vUrl = (file) => (typeof window !== 'undefined' && window.MarkDDBridge && typeof window.MarkDDBridge.getVendorUrl === 'function')
+            ? window.MarkDDBridge.getVendorUrl(file)
+            : ((typeof window !== 'undefined' && window.location && window.location.href && !window.location.href.startsWith('about:')) ? new URL('vendor/' + file, window.location.href).href : ('vendor/' + file));
+        const safeTitle = String(title || 'MarkDD Export').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
         return `<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${title}</title>
+    <title>${safeTitle}</title>
     <link rel="stylesheet" href="${vUrl('highlight-github.min.css')}">
     <link rel="stylesheet" href="${vUrl('katex.min.css')}">
     
@@ -2204,7 +2203,7 @@ class Preview {
                 // Export requirement: DO NOT process inline math in exported HTML.
                 // Leave inlineMath empty so only display math is handled during export.
                 inlineMath: [],
-                displayMath: [['$', '$'], ['\\[', '\\]']],
+                displayMath: [['$$', '$$'], ['\\[', '\\]']],
                 processEscapes: true,
                 processEnvironments: true,
                 packages: ['base', 'ams', 'noerrors', 'noundefined', 'mhchem']

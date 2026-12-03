@@ -1950,10 +1950,10 @@ class CVManager {
     <title>CV - ${name}</title>
     
     <!-- KaTeX for math expressions (local vendor) -->
-    <link rel="stylesheet" href="${typeof window !== 'undefined' && window.location && window.location.href && !window.location.href.startsWith('about:') ? new URL('vendor/katex.min.css', window.location.href).href : 'vendor/katex.min.css'}">
+    <link rel="stylesheet" href="${(typeof window !== 'undefined' && window.MarkDDBridge && typeof window.MarkDDBridge.getVendorUrl === 'function') ? window.MarkDDBridge.getVendorUrl('katex.min.css') : ((typeof window !== 'undefined' && window.location && window.location.href && !window.location.href.startsWith('about:')) ? new URL('vendor/katex.min.css', window.location.href).href : 'vendor/katex.min.css')}">
     
     <!-- Code syntax highlighting (local vendor) -->
-    <link rel="stylesheet" href="${typeof window !== 'undefined' && window.location && window.location.href && !window.location.href.startsWith('about:') ? new URL('vendor/highlight-github.min.css', window.location.href).href : 'vendor/highlight-github.min.css'}">
+    <link rel="stylesheet" href="${(typeof window !== 'undefined' && window.MarkDDBridge && typeof window.MarkDDBridge.getVendorUrl === 'function') ? window.MarkDDBridge.getVendorUrl('highlight-github.min.css') : ((typeof window !== 'undefined' && window.location && window.location.href && !window.location.href.startsWith('about:')) ? new URL('vendor/highlight-github.min.css', window.location.href).href : 'vendor/highlight-github.min.css')}">
     
     <style id="theme-css">
         ${themeCSS}

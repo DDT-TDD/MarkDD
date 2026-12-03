@@ -3108,8 +3108,8 @@ class BookEngine {
 
                     const page = await browser.newPage();
                     
-                    // Load the print-optimized HTML
-                    const fileUrl = `file:///${printPath.replace(/\\/g, '/')}`;
+                    // Load the print-optimized HTML (handles spaces, #, %, Unicode safely)
+                    const fileUrl = require('url').pathToFileURL(printPath).href;
                     this.logger.info(`[BookEngine] Loading print-ready book from ${fileUrl}`);
                     
                     await page.goto(fileUrl, {
